@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
@@ -12,6 +13,8 @@ use crate::system;
 
 const HISTORY_LIMIT: usize = 100;
 const LEGACY_DIR: &str = "ModoJogoLimpeza";
+
+static CHOSEN_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// When a program may be terminated if it does not close on request.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -338,12 +341,18 @@ fn data_dirs() -> (PathBuf, PathBuf) {
     (base.join(crate::APP_NAME), base.join(LEGACY_DIR))
 }
 
-/// The folder with the app's data. The one from before the rename stays in use until `migrate_legacy_data` moves it.
+/// Keeps the app's data in `dir` for the rest of the run, instead of the usual folder. Only the first call counts.
+pub fn use_data_dir(dir: PathBuf) -> bool {
+    CHOSEN_DIR.set(dir).is_ok()
+}
+
+/// The folder with the app's data: the one chosen with `use_data_dir`, else the usual one. The one from before the
+/// rename stays in use until `migrate_legacy_data` moves it.
 pub fn data_dir() -> PathBuf {
-    let (current, legacy) = data_dirs();
-    let dir = match (current.is_dir(), legacy.is_dir()) {
-        (false, true) => legacy,
-        _ => current,
+    let dir = match (CHOSEN_DIR.get(), data_dirs()) {
+        (Some(chosen), _) => chosen.clone(),
+        (None, (current, legacy)) if !current.is_dir() && legacy.is_dir() => legacy,
+        (None, (current, _)) => current,
     };
     let _ = fs::create_dir_all(&dir);
     dir
@@ -399,7 +408,11 @@ pub fn add_history(kind: HistoryKind, freed: u64, summary: Summary) {
     let mut history = load_history();
     history.insert(0, HistoryEntry { date: HistoryDate::Local(now_local()), kind, freed, summary });
     history.truncate(HISTORY_LIMIT);
-    let _ = write_json("history.json", &history);
+    let _ = save_history(&history);
+}
+
+pub fn save_history(history: &[HistoryEntry]) -> std::io::Result<()> {
+    write_json("history.json", &history)
 }
 
 pub fn load_session() -> Option<Session> {

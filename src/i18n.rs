@@ -83,6 +83,7 @@ pub struct Texts {
     pub history: &'static str,
     pub settings: &'static str,
     pub drive_c: &'static str,
+    pub demo_tag: &'static str,
 
     pub game_mode_subtitle: &'static str,
     pub preparing_subtitle: &'static str,
@@ -796,6 +797,7 @@ pub static PT_BR: Texts = Texts {
     history: "Histórico",
     settings: "Configurações",
     drive_c: "DISCO C:",
+    demo_tag: "Demo",
 
     game_mode_subtitle: "Fecha programas pesados, desliga a WSL e ajusta a energia para jogar.",
     preparing_subtitle: "Preparando o computador.",
@@ -998,6 +1000,7 @@ pub static EN: Texts = Texts {
     history: "History",
     settings: "Settings",
     drive_c: "DRIVE C:",
+    demo_tag: "Demo",
 
     game_mode_subtitle: "Closes heavy programs, shuts down WSL and sets the power mode for gaming.",
     preparing_subtitle: "Getting the computer ready.",
