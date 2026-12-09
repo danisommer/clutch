@@ -14,14 +14,14 @@ use eframe::egui::{
     Sense, StrokeKind, Ui, Vec2, ViewportCommand, WidgetInfo, WidgetType,
 };
 
-use crate::admin;
+use crate::backend::Backend;
 use crate::cleanup::{self, Analysis, Catalog, Category, CleanupResult, Group};
 use crate::debloat::{self, ItemState, Section};
 use crate::drivers::{self, GpuUpdate};
 use crate::eco_mode;
 use crate::game_mode::{self, Item, Status};
 use crate::i18n::{self, Texts};
-use crate::games::{self, Game};
+use crate::games::Game;
 use crate::storage::{
     self, ChosenGame, Config, CustomGame, Force, HistoryEntry, HistoryKind, LanguageChoice, Launcher, ProgramConfig, Session, Summary,
     ThemeChoice,
@@ -175,6 +175,8 @@ enum CleanupAction {
 }
 
 pub struct App {
+    backend: Arc<dyn Backend>,
+    demo: bool,
     page: Page,
     config: Config,
     t: &'static Texts,
@@ -225,20 +227,23 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext) -> Self {
+    pub fn new(cc: &eframe::CreationContext, backend: Arc<dyn Backend>, demo: bool) -> Self {
         let config = storage::load_config();
         theme::apply(&cc.egui_ctx, config.theme);
         let (tx, rx) = mpsc::channel();
         let session = storage::load_session();
         let mode = Mode::of(session.as_ref().is_some_and(|s| s.eco.is_some()));
         let mut app = App {
+            free_space_c: backend.free_space(),
+            _window_marker: backend.mark_window(),
+            backend,
+            demo,
             page: mode.page(),
             t: i18n::texts_for(config.language),
             config,
             catalog: cleanup::catalog(),
             tx,
             rx,
-            free_space_c: system::free_space("C:\\"),
             mode,
             phase: if session.is_some() { SessionPhase::Active } else { SessionPhase::Ready },
             overview_items: Vec::new(),
@@ -277,7 +282,6 @@ impl App {
             driver_restore_point: true,
             driver_report: None,
             vendor_installer: None,
-            _window_marker: watcher::mark_window(),
             close_at: None,
         };
         app.refresh_overview(&cc.egui_ctx);
@@ -306,8 +310,9 @@ impl App {
         self.loading_eco = true;
         let config = self.config.clone();
         let t = self.t;
+        let backend = self.backend.clone();
         self.spawn_task(ctx, move |tx, _| {
-            let _ = tx.send(Message::EcoOverview(eco_mode::overview(&config, t)));
+            let _ = tx.send(Message::EcoOverview(backend.eco_overview(&config, t)));
         });
     }
 
@@ -328,17 +333,18 @@ impl App {
         self.loading_overview = true;
         let config = self.config.effective();
         let t = self.t;
+        let backend = self.backend.clone();
         self.spawn_task(ctx, move |tx, _| {
-            let items = game_mode::overview(&config, t);
-            let games = games::installed(&config);
+            let (items, games) = backend.overview(&config, t);
             let _ = tx.send(Message::Overview { items, games });
         });
     }
 
     fn find_candidates(&mut self, ctx: &egui::Context) {
         let config = self.config.clone();
+        let backend = self.backend.clone();
         self.spawn_task(ctx, move |tx, _| {
-            let _ = tx.send(Message::Candidates(game_mode::programs_to_add(&config)));
+            let _ = tx.send(Message::Candidates(backend.programs_to_add(&config)));
         });
     }
 
@@ -405,12 +411,13 @@ impl App {
         self.game_progress = self.t.step_preparing.into();
         let config = self.config.clone();
         let t = self.t;
+        let backend = self.backend.clone();
         self.spawn_task(ctx, move |tx, ctx| {
             let progress = |step: &str| {
                 let _ = tx.send(Message::GameProgress(step.into()));
                 ctx.request_repaint();
             };
-            let _ = tx.send(Message::Activated(eco_mode::activate(&config, t, &progress)));
+            let _ = tx.send(Message::Activated(backend.activate_eco(&config, t, &progress)));
         });
     }
 
@@ -421,12 +428,13 @@ impl App {
         let config = self.config.effective();
         let t = self.t;
         let game = config.game.as_ref().and_then(|chosen| self.games.iter().find(|g| g.is(chosen)).cloned());
+        let backend = self.backend.clone();
         self.spawn_task(ctx, move |tx, ctx| {
             let progress = |step: &str| {
                 let _ = tx.send(Message::GameProgress(step.into()));
                 ctx.request_repaint();
             };
-            let activation = game_mode::activate(&config, game.as_ref(), t, &progress);
+            let activation = backend.activate(&config, game.as_ref(), t, &progress);
             let _ = tx.send(Message::Activated(activation));
         });
     }
@@ -437,9 +445,10 @@ impl App {
         self.phase = SessionPhase::Deactivating;
         let config = self.config.clone();
         let t = self.t;
+        let backend = self.backend.clone();
         self.spawn_task(ctx, move |tx, _| {
             let items = match storage::claim_session() {
-                Some(session) => game_mode::deactivate(&session, config.reopens(&session), t),
+                Some(session) => backend.deactivate(&session, config.reopens(&session), t),
                 None => wait_for_watcher_summary(),
             };
             let _ = tx.send(Message::Deactivated(items));
@@ -451,21 +460,22 @@ impl App {
         self.cleanup_warning = None;
         self.catalog = cleanup::catalog();
         let t = self.t;
+        let backend = self.backend.clone();
         self.spawn_task(ctx, move |tx, ctx| {
             let progress = |name: &str| {
                 let _ = tx.send(Message::CleanupProgress(name.into()));
                 ctx.request_repaint();
             };
-            let _ = tx.send(Message::Analyzed(cleanup::analyze(t, &progress)));
+            let _ = tx.send(Message::Analyzed(backend.analyze_cleanup(t, &progress)));
         });
     }
 
     fn measure_system(&mut self, ctx: &egui::Context) {
         self.cleanup_phase = CleanupPhase::MeasuringSystem;
         let t = self.t;
+        let backend = self.backend.clone();
         self.spawn_task(ctx, move |tx, _| {
-            let result = admin::measure_system().map_err(|error| t.admin_error(error, t.permission_denied_measure));
-            let _ = tx.send(Message::SystemMeasured(result));
+            let _ = tx.send(Message::SystemMeasured(backend.measure_system(t)));
         });
     }
 
@@ -480,7 +490,7 @@ impl App {
         self.save_config();
     }
 
-    /// Cleans the user targets in this process, then the system targets through one elevated run.
+    /// Cleans the chosen categories and records the cleanup in the history.
     fn clean(&mut self, ctx: &egui::Context) {
         self.remember_selection();
         self.cleanup_phase = CleanupPhase::Cleaning;
@@ -490,29 +500,13 @@ impl App {
         let selected: Vec<&Category> = self.catalog.categories.iter().filter(|c| self.selection.contains(&c.id)).collect();
         let ids: Vec<String> = selected.iter().map(|c| c.id.clone()).collect();
         let admin_ids: Vec<String> = selected.iter().filter(|c| c.targets.iter().any(|t| t.admin)).map(|c| c.id.clone()).collect();
+        let backend = self.backend.clone();
         self.spawn_task(ctx, move |tx, ctx| {
             let progress = |name: &str| {
                 let _ = tx.send(Message::CleanupProgress(name.into()));
                 ctx.request_repaint();
             };
-            let mut by_id: HashMap<String, CleanupResult> = cleanup::clean(&ids, false, recycle_folders, t, &progress).into_iter().map(|r| (r.id.clone(), r)).collect();
-            let mut warning = None;
-            if !admin_ids.is_empty() {
-                progress(t.system_items_waiting);
-                match admin::clean_system(&admin_ids, recycle_folders, t.language) {
-                    Ok(admin_results) => {
-                        for r in admin_results {
-                            let entry = by_id.entry(r.id.clone()).or_insert_with(|| CleanupResult { id: r.id.clone(), ..Default::default() });
-                            entry.tally.add(r.tally);
-                            if r.error.is_some() {
-                                entry.error = r.error;
-                            }
-                        }
-                    }
-                    Err(error) => warning = Some(t.admin_error(error, t.permission_denied_clean)),
-                }
-            }
-            let results: Vec<CleanupResult> = ids.iter().filter_map(|id| by_id.remove(id)).collect();
+            let (results, warning) = backend.clean(&ids, &admin_ids, recycle_folders, t, &progress);
             let freed: u64 = results.iter().map(|r| r.tally.bytes).sum();
             storage::add_history(HistoryKind::Cleanup, freed, Summary::Cleanup { categories: results.len() });
             let _ = tx.send(Message::Cleaned { results, warning });
@@ -539,9 +533,9 @@ impl App {
         self.cleanup_phase = CleanupPhase::Analyzing;
         self.cleanup_progress = self.t.open_programs.into();
         let t = self.t;
+        let backend = self.backend.clone();
         self.spawn_task(ctx, move |tx, _| {
-            let items = game_mode::close_programs(&programs).iter().map(|r| r.item(t)).collect();
-            let _ = tx.send(Message::BlockersClosed(items));
+            let _ = tx.send(Message::BlockersClosed(backend.close_programs(&programs, t)));
         });
     }
 
@@ -656,7 +650,7 @@ impl App {
                     self.results = results;
                     self.cleanup_warning = warning;
                     self.cleanup_phase = CleanupPhase::Done;
-                    self.free_space_c = system::free_space("C:\\");
+                    self.free_space_c = self.backend.free_space();
                     self.history = storage::load_history();
                 }
                 Message::BlockersClosed(items) => {
@@ -713,6 +707,10 @@ impl App {
             mark(ui, 28.0);
             ui.add_space(4.0);
             ui.label(text(APP_NAME, semibold(24.0), pal.text));
+            if self.demo {
+                ui.add_space(6.0);
+                tag(ui, t.demo_tag, pal.accent_text);
+            }
         });
         ui.add_space(16.0);
         let (bar, _) = ui.allocate_exact_size(Vec2::new(28.0, 4.0), Sense::hover());
@@ -805,7 +803,7 @@ impl App {
             Some(GameAction::KeepOpen) => self.close_at = None,
             Some(GameAction::Back) => {
                 self.phase = SessionPhase::Ready;
-                self.free_space_c = system::free_space("C:\\");
+                self.free_space_c = self.backend.free_space();
                 match own {
                     Mode::Game => self.refresh_overview(ctx),
                     Mode::Eco => self.refresh_eco(ctx),
@@ -1295,7 +1293,7 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.label(text(t.report_saved(&path.display().to_string()), regular(13.0), pal.text_muted));
                             if link(ui, t.open_file, pal.accent_text).clicked() {
-                                system::shell_open(&path.to_string_lossy());
+                                self.backend.shell_open(&path.to_string_lossy());
                             }
                         });
                     }
@@ -1324,34 +1322,21 @@ impl App {
     fn analyze_debloat(&mut self, ctx: &egui::Context) {
         self.debloat_phase = DebloatPhase::Analyzing;
         let catalog = self.debloat_catalog.clone();
+        let backend = self.backend.clone();
         self.spawn_task(ctx, move |tx, _| {
-            let _ = tx.send(Message::DebloatAnalyzed(debloat::analyze(&catalog)));
+            let _ = tx.send(Message::DebloatAnalyzed(backend.analyze_debloat(&catalog)));
         });
     }
 
-    /// Changes the user's own settings and apps in this process, then the rest through one elevated run.
     fn run_debloat(&mut self, ctx: &egui::Context, ids: Vec<String>, action: debloat::Action) {
         self.debloat_phase = DebloatPhase::Running;
         self.debloat_outcomes.clear();
         self.debloat_warning = None;
         let t = self.t;
         let catalog = self.debloat_catalog.clone();
-        let needs_admin = catalog.items.iter().any(|i| ids.contains(&i.id) && i.needs_admin());
+        let backend = self.backend.clone();
         self.spawn_task(ctx, move |tx, _| {
-            let mut outcomes = debloat::run(&catalog, &ids, action, false);
-            let mut warning = None;
-            if needs_admin {
-                match admin::debloat_system(&ids, action) {
-                    Ok(elevated) => {
-                        for result in elevated {
-                            if let Some(outcome) = outcomes.iter_mut().find(|o| o.id == result.id) {
-                                outcome.failures.extend(result.failures);
-                            }
-                        }
-                    }
-                    Err(error) => warning = Some(t.admin_error(error, t.permission_denied_debloat)),
-                }
-            }
+            let (outcomes, warning) = backend.run_debloat(&catalog, &ids, action, t);
             let _ = tx.send(Message::DebloatDone { action, ids, outcomes, warning });
         });
     }
@@ -1402,7 +1387,7 @@ impl App {
             }
             Some(DebloatAction::Undo(id)) => self.run_debloat(ctx, vec![id], debloat::Action::Undo),
             Some(DebloatAction::Reinstall(name)) => {
-                system::shell_open(&debloat::store_search_uri(&name));
+                self.backend.shell_open(&debloat::store_search_uri(&name));
             }
             None => {}
         }
@@ -1489,35 +1474,34 @@ impl App {
         self.drivers_step = drivers::Step::Graphics;
         self.driver_report = None;
         self.vendor_installer = None;
+        let backend = self.backend.clone();
         self.spawn_task(ctx, move |tx, ctx| {
             let progress = |step: drivers::Step| {
                 let _ = tx.send(Message::DriversStep(step));
                 ctx.request_repaint();
             };
-            let _ = tx.send(Message::DriversChecked(drivers::check(&progress)));
+            let _ = tx.send(Message::DriversChecked(backend.check_drivers(&progress)));
         });
     }
 
-    /// Installs the checked Windows Update drivers through one elevated run.
+    /// Installs the checked Windows Update drivers.
     fn install_drivers(&mut self, ctx: &egui::Context) {
         self.drivers_phase = DriversPhase::Installing;
         let t = self.t;
         let ids: Vec<String> = self.driver_selection.iter().cloned().collect();
         let restore_point = self.driver_restore_point;
+        let backend = self.backend.clone();
         self.spawn_task(ctx, move |tx, _| {
-            let result = match admin::install_drivers(&ids, restore_point) {
-                Ok(report) => report.map_err(|error| t.windows_update_failed(&error)),
-                Err(error) => Err(t.admin_error(error, t.permission_denied_drivers)),
-            };
-            let _ = tx.send(Message::DriversInstalled(result));
+            let _ = tx.send(Message::DriversInstalled(backend.install_drivers(&ids, restore_point, t)));
         });
     }
 
     /// Downloads the graphics vendor's installer and starts it once its signature is confirmed.
     fn run_vendor_installer(&mut self, ctx: &egui::Context, address: String) {
         self.drivers_phase = DriversPhase::Downloading;
+        let backend = self.backend.clone();
         self.spawn_task(ctx, move |tx, _| {
-            let _ = tx.send(Message::VendorInstaller(drivers::run_amd_installer(&address, &admin::exchange_dir())));
+            let _ = tx.send(Message::VendorInstaller(backend.run_vendor_installer(&address)));
         });
     }
 
@@ -1553,7 +1537,7 @@ impl App {
             Some(DriversAction::Install) => self.install_drivers(ctx),
             Some(DriversAction::RunInstaller(address)) => self.run_vendor_installer(ctx, address),
             Some(DriversAction::OpenPage(address)) => {
-                system::shell_open(address);
+                self.backend.shell_open(address);
             }
             None => {}
         }

@@ -166,6 +166,10 @@ cargo test                                      # unit tests, including the safe
 cargo test print_ -- --ignored --nocapture      # read-only diagnostics of this machine
 ```
 
+### Demo mode
+
+`Clutch.exe --demo` opens the app on an invented laptop, for screenshots and videos. Every page works, but nothing reads or changes the real computer: the programs, games, files, drivers and Windows settings shown are made up, no administrator rights are asked for and the watcher never starts. The settings, history and session go to `%TEMP%\Clutch-demo`, which starts over on every run, so the real ones in `%LOCALAPPDATA%\Clutch` are never touched.
+
 ## Where things live
 
 | What | Where |
@@ -235,8 +239,10 @@ Rules that break these limits are skipped and listed in Settings, with the reaso
 
 ```
 src/
-  main.rs        entry point: window, --watcher and --admin modes
+  main.rs        entry point: window, --watcher, --admin and --demo modes
   app.rs         main window and pages
+  backend.rs     what the window asks of the computer, done for real
+  demo.rs        the invented laptop of --demo
   theme.rs       light and dark palettes, fonts and widgets
   i18n.rs        every text shown to the user, in Portuguese and English
   game_mode.rs   status checks, closing programs, activation and restore
